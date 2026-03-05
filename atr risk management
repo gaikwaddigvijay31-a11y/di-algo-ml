@@ -1,0 +1,270 @@
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from datetime import timedelta
+import math
+import os
+
+# ---------- Configuration ----------
+OUT_DIR = "./backtest_outputs"
+os.makedirs(OUT_DIR, exist_ok=True)
+
+# Default execution parameters (tweak as needed)
+SLIPPAGE_PCT = 0.0005        # 0.05% slippage on price when entering/exiting
+COMMISSION_PER_TRADE = 0.0   # absolute fee per trade (set to your broker fee)
+RISK_PER_TRADE_PCT = 0.5    # risk per trade of portfolio (1%)
+INITIAL_CAPITAL = 2000.0
+
+# ---------- Utility metrics ----------
+def max_drawdown(equity_series: pd.Series):
+    hwm = equity_series.cummax()
+    dd = (equity_series - hwm) / hwm
+    end = dd.idxmin()
+    return float(dd.min()), end
+
+def sharpe_ratio(returns: pd.Series, freq=252*390):  # freq for minute: approx trading minutes/year ~ 252*390
+    # returns should be period returns (not cumulative)
+    if returns.std() == 0:
+        return np.nan
+    mu = returns.mean() * freq
+    sigma = returns.std() * np.sqrt(freq)
+    return (mu / sigma) if sigma!=0 else np.nan
+
+def cagr(equity: pd.Series):
+    if len(equity) < 2:
+        return np.nan
+    days = (equity.index[-1] - equity.index[0]).days
+    if days == 0:
+        return np.nan
+    years = days / 365.25
+    start = equity.iloc[0]
+    end = equity.iloc[-1]
+    return (end / start) ** (1/years) - 1
+
+# ---------- Indicator helpers ----------
+def add_indicators(df: pd.DataFrame, fast=500, slow=550, atr_len=100):
+    df = df.copy()
+    price_col = 'close' if 'close' in df.columns else 'mid_price'
+    df['close_price'] = df[price_col]
+    df['ema_fast'] = df['close_price'].ewm(span=fast, adjust=False).mean()
+    df['ema_slow'] = df['close_price'].ewm(span=slow, adjust=False).mean()
+    # ATR (using high/low/close if available)
+    if {'high','low','close'}.issubset(df.columns):
+        high = df['high']; low = df['low']; close = df['close']
+        tr1 = high - low
+        tr2 = (high - close.shift()).abs()
+        tr3 = (low - close.shift()).abs()
+        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+        df['atr'] = tr.rolling(atr_len, min_periods=1).mean()
+    else:
+        # fallback: use rolling std of returns scaled
+        df['atr'] = df['close_price'].pct_change().rolling(atr_len, min_periods=1).std() * df['close_price'] * np.sqrt(atr_len)
+    return df
+
+# ---------- Backtest core ----------
+def backtest_ema_atr(df_raw: pd.DataFrame,
+                     fast=300, slow=108, atr_len=100,
+                     stop_atr=3.0, take_atr=6.0,
+                     initial_capital=INITIAL_CAPITAL,
+                     risk_per_trade_pct=RISK_PER_TRADE_PCT,
+                     slippage_pct=SLIPPAGE_PCT,
+                     commission=COMMISSION_PER_TRADE,
+                     is_minute=True):
+    """
+    EMA crossover strategy:
+      - Entry: fast EMA crosses above slow EMA -> go LONG (no shorts)
+      - Size: risk-per-trade based on ATR stop distance
+      - Stop: entry_price - stop_atr * ATR
+      - Take Profit: entry_price + take_atr * ATR
+      - Exit: TP or SL hit, or opposite crossover
+    Returns: dict with performance, trades, equity curve, df (with indicators)
+    """
+    df = df_raw.copy().sort_index()
+    df = add_indicators(df, fast=fast, slow=slow, atr_len=atr_len)
+    price_col = 'close_price'
+    df['signal'] = 0
+    df.loc[df['ema_fast'] > df['ema_slow'], 'signal'] = 1
+    df['signal_shift'] = df['signal'].shift(1).fillna(0)
+    df['cross'] = df['signal'] - df['signal_shift']  # 1 = enter long, -1 = exit long or short enter
+
+    # Backtest state
+    capital = initial_capital
+    position = 0  # shares
+    entry_price = None
+    entry_idx = None
+    stop_price = None
+    take_price = None
+
+    equity_curve = []
+    timestamps = []
+    trades = []  # records
+
+    # For minute bars, assume we enter at next bar open (use current close as proxy)
+    for idx, row in df.iterrows():
+        price = row[price_col]
+        atr = row['atr'] if not np.isnan(row['atr']) else 0.0
+        cross = row['cross']
+
+        # if no position and entry signal
+        if position == 0 and cross == 1:
+            # compute stop and take
+            stop_price = price - stop_atr * atr
+            take_price = price + take_atr * atr
+            # per-share risk
+            risk_per_share = price - stop_price
+            if risk_per_share <= 0 or np.isnan(risk_per_share) or atr==0:
+                # can't size properly; skip
+                position = 0
+                entry_price = None
+                continue
+            # size such that loss if stop hit = risk_per_trade_pct * capital
+            risk_amount = risk_per_trade_pct * capital
+            raw_shares = math.floor(risk_amount / risk_per_share)
+            if raw_shares <= 0:
+                continue
+            # account for slippage on entry (worse price)
+            fill_price = price * (1 + slippage_pct)
+            cost = raw_shares * fill_price + commission
+            if cost > capital:
+                # reduce shares
+                raw_shares = max(0, math.floor((capital - commission) / (fill_price)))
+                if raw_shares == 0:
+                    continue
+                cost = raw_shares * fill_price + commission
+            # take the trade
+            position = raw_shares
+            entry_price = fill_price
+            entry_idx = idx
+            capital -= cost
+            trades.append({
+                'entry_time': idx, 'side': 'BUY', 'size': position, 'entry_price': entry_price,
+                'stop_price': stop_price, 'take_price': take_price, 'cost': cost
+            })
+
+        # if in position, check exits: stop, take, or opposite cross
+        elif position > 0:
+            # conservative intrabar check (we only have bar OHLC sometimes). We'll use close/ high/low if available.
+            low = row['low'] if 'low' in row and not np.isnan(row['low']) else price
+            high = row['high'] if 'high' in row and not np.isnan(row['high']) else price
+
+            exit_trade = False
+            exit_price = None
+            exit_reason = None
+
+            # stop hit? (low <= stop_price)
+            if low <= stop_price:
+                exit_trade = True
+                # assume fill at stop_price + slippage
+                exit_price = stop_price * (1 - slippage_pct)
+                exit_reason = 'STOP'
+            # take profit?
+            elif high >= take_price:
+                exit_trade = True
+                exit_price = take_price * (1 - slippage_pct)
+                exit_reason = 'TP'
+            # opposite crossover -> close
+            elif cross == -1:
+                exit_trade = True
+                exit_price = price * (1 - slippage_pct)
+                exit_reason = 'CROSS'
+            # end of data: exit at close
+            # We'll handle after loop
+
+            if exit_trade:
+                proceeds = position * exit_price - commission
+                pnl = proceeds - (position * entry_price)
+                capital += proceeds
+                trades[-1].update({
+                    'exit_time': idx, 'exit_price': exit_price, 'pnl': pnl, 'exit_reason': exit_reason
+                })
+                # reset
+                position = 0
+                entry_price = None
+                entry_idx = None
+                stop_price = None
+                take_price = None
+
+        # record equity = capital + unrealized
+        unreal = position * price if position>0 else 0.0
+        equity = capital + unreal
+        equity_curve.append(equity)
+        timestamps.append(idx)
+
+    # final close if still position open
+    if position > 0:
+        final_price = df.iloc[-1][price_col] * (1 - slippage_pct)
+        proceeds = position * final_price - commission
+        pnl = proceeds - (position * entry_price)
+        capital += proceeds
+        trades[-1].update({
+            'exit_time': df.index[-1], 'exit_price': final_price, 'pnl': pnl, 'exit_reason': 'END'
+        })
+        position = 0
+        entry_price = None
+        equity = capital
+        equity_curve[-1] = equity
+
+    equity_series = pd.Series(equity_curve, index=timestamps, name='equity')
+    returns = equity_series.pct_change().fillna(0)
+
+    # performance
+    dd, dd_end = max_drawdown(equity_series)
+    perf = {
+        'start_equity': float(equity_series.iloc[0]),
+        'end_equity': float(equity_series.iloc[-1]),
+        'total_return_pct': float((equity_series.iloc[-1] / equity_series.iloc[0] - 1) * 100),
+        'cagr': cagr(equity_series),
+        'sharpe': sharpe_ratio(returns, freq=(252*390 if is_minute else 252)),
+        'max_drawdown_pct': float(dd * 100),
+        'trades': len(trades)
+    }
+
+    trades_df = pd.DataFrame(trades)
+    # Save outputs
+    equity_series.to_csv(os.path.join(OUT_DIR, 'equity_curve.csv'))
+    trades_df.to_csv(os.path.join(OUT_DIR, 'trades.csv'), index=False)
+
+    # Plot equity curve + price with trades
+    plt.figure(figsize=(14,6))
+    plt.subplot(2,1,1)
+    plt.plot(df.index, df['close_price'], label='Price')
+    buys = trades_df[['entry_time','entry_price']].dropna() if not trades_df.empty else pd.DataFrame()
+    if not buys.empty:
+        plt.scatter(buys['entry_time'], buys['entry_price'], marker='^', color='g', label='Entry', s=30)
+    sels = trades_df[['exit_time','exit_price']].dropna() if not trades_df.empty else pd.DataFrame()
+    if not sels.empty:
+        plt.scatter(sels['exit_time'], sels['exit_price'], marker='v', color='r', label='Exit', s=30)
+    plt.legend(); plt.title('Price & Trades')
+
+    plt.subplot(2,1,2)
+    plt.plot(equity_series.index, equity_series.values, label='Equity')
+    plt.title('Equity Curve'); plt.legend()
+    plt.tight_layout()
+    plt.show()
+
+    return {
+        'perf': perf,
+        'equity': equity_series,
+        'trades': trades_df,
+        'df': df
+    }
+
+# ---------- Example usage ----------
+if __name__ == "__main__":
+    TOKEN = ""
+
+    df = fetch_candles_upstox(
+        symbol="NSE_EQ|INE091G01026",
+        interval="1minute",
+        from_date="2026-02-23",
+        to_date="2026-02-24",
+        token=TOKEN
+    )
+
+    results = backtest_ema_atr(df)
+    print(results['perf'])
+
+
+
+
